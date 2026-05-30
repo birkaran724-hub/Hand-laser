@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Hand Laser FX</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;font-family:'Courier New',monospace;overflow:hidden}
+  h1{color:rgba(255,255,255,0.25);font-size:11px;letter-spacing:.35em;text-transform:uppercase;margin-bottom:10px}
+  #wrap{position:relative;width:100vw;max-width:640px;aspect-ratio:3/4;background:#000}
+  #video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+  #canvas{position:absolute;inset:0;width:100%;height:100%;transform:scaleX(-1)}
+  #hud{position:absolute;top:8px;left:8px;display:flex;flex-direction:column;gap:4px;pointer-events:none;z-index:5}
+  .s{background:rgba(0,0,0,0.55);border:1px solid rgba(0,255,180,0.3);color:#00ffc8;font-size:10px;padding:3px 7px;letter-spacing:.08em;text-transform:uppercase}
+  #tip{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);color:rgba(255,255,255,0.35);font-size:11px;letter-spacing:.1em;text-transform:uppercase;white-space:nowrap;z-index:5}
+  #overlay{position:absolute;inset:0;background:#000;z-index:10;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;color:rgba(255,255,255,0.55);font-size:12px;letter-spacing:.18em;text-transform:uppercase}
+  .dots{display:flex;gap:7px}
+  .dots span{width:6px;height:6px;border-radius:50%;background:#00ffc8;animation:blink 1.2s infinite}
+  .dots span:nth-child(2){animation-delay:.2s}
+  .dots span:nth-child(3){animation-delay:.4s}
+  @keyframes blink{0%,80%,100%{opacity:.15;transform:scale(.8)}40%{opacity:1;transform:scale(1)}}
+  #startBtn{display:none;margin-top:8px;padding:10px 28px;background:transparent;border:1px solid #00ffc8;color:#00ffc8;font-family:'Courier New',monospace;font-size:12px;letter-spacing:.2em;text-transform:uppercase;cursor:pointer}
+  #startBtn:active{background:rgba(0,255,200,0.1)}
+</style>
+</head>
+<body>
+<h1>Hand Laser FX</h1>
+<div id="wrap">
+  <video id="video" autoplay muted playsinline></video>
+  <canvas id="canvas"></canvas>
+  <div id="hud">
+    <div class="s" id="sh">Hands: 0</div>
+    <div class="s" id="sf">FPS: —</div>
+  </div>
+  <div id="tip">Show your hands</div>
+  <div id="overlay">
+    <div class="dots"><span></span><span></span><span></span></div>
+    <span id="msg">Loading…</span>
+    <button id="startBtn" onclick="startCamera()">Allow Camera</button>
+  </div>
+</div>
+
+<!-- TF.js + HandPose — reliable on iOS Safari -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/hand-pose-detection@2.0.1/dist/hand-pose-detection.min.js"></script>
+<script>
+const video   = document.getElementById('video');
+const canvas  = document.getElementById('canvas');
+const ctx     = canvas.getContext('2d');
+const overlay = document.getElementById('overlay');
+const msg     = document.getElementById('msg');
+const sh      = document.getElementById('sh');
+const sf      = document.getElementById('sf');
+const tip     = document.getElementById('tip');
+const startBtn= document.getElementById('startBtn');
+
+// Portrait-friendly: use video natural size
+const W = 480, H = 640;
+
+const COLORS = ['#ff00ff','#00ffff','#ffff00','#ff4444','#00ff88','#ff8800','#aaaaff','#ffffff'];
+
+// TFJS HandPose keypoint order (MediaPipe 21-point)
+// Fingertips: thumb=4, index=8, middle=12, ring=16, pinky=20
+const TIPS  = [4,8,12,16,20];
+const WRIST = 0;
+
+let detector = null;
+let running  = false;
+let frameCount=0, lastFpsT=performance.now();
+
+function resize(){
+  const wrap = document.getElementById('wrap');
+  canvas.width  = wrap.offsetWidth;
+  canvas.height = wrap.offsetHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+function scaleKP(kp){
+  // kp.x/y are in video pixel coords (video is 480×640 or whatever camera gives)
+  // scale to canvas size
+  const vw = video.videoWidth  || W;
+  const vh = video.videoHeight || H;
+  return {
+    x: (kp.x / vw) * canvas.width,
+    y: (kp.y / vh) * canvas.height
+  };
+}
+
+function glowLine(x1,y1,x2,y2,col,w=2){
+  ctx.save();
+  ctx.shadowColor=col; ctx.shadowBlur=24;
+  ctx.strokeStyle=col; ctx.lineWidth=w; ctx.globalAlpha=0.88;
+  ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+  ctx.shadowBlur=6; ctx.strokeStyle='#fff'; ctx.lineWidth=w*0.35; ctx.globalAlpha=0.65;
+  ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+  ctx.restore();
+}
+function glowDot(x,y,col,r=4){
+  ctx.save();
+  ctx.shadowColor=col; ctx.shadowBlur=22;
+  ctx.fillStyle='#fff'; ctx.globalAlpha=0.9;
+  ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function drawHand(kps){
+  const tips  = TIPS.map(i => scaleKP(kps[i]));
+  const wrist = scaleKP(kps[WRIST]);
+
+  // Wrist → each fingertip fan
+  tips.forEach((t,i) => glowLine(wrist.x,wrist.y,t.x,t.y,COLORS[i],2.8));
+  // Adjacent tip connections
+  for(let i=0;i<tips.length-1;i++)
+    glowLine(tips[i].x,tips[i].y,tips[i+1].x,tips[i+1].y,COLORS[i+3],1.6);
+  // Cross-diagonals
+  [[0,2],[1,3],[0,4],[2,4],[1,4]].forEach(([a,b],i)=>
+    glowLine(tips[a].x,tips[a].y,tips[b].x,tips[b].y,COLORS[(i+5)%8],1.2));
+  // Dots
+  tips.forEach((t,i)=>glowDot(t.x,t.y,COLORS[i],4));
+  glowDot(wrist.x,wrist.y,'#fff',5);
+}
+
+function drawPortal(hA,hB){
+  const tA = TIPS.map(i=>scaleKP(hA[i]));
+  const tB = TIPS.map(i=>scaleKP(hB[i]));
+  [[0,0],[1,1],[2,2],[3,3],[4,4],[0,4],[4,0]].forEach(([a,b],i)=>
+    glowLine(tA[a].x,tA[a].y,tB[b].x,tB[b].y,COLORS[(i+1)%8],1.3));
+}
+
+async function detect(){
+  if(!running) return;
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  let hands = [];
+  if(video.readyState >= 2 && detector){
+    try{ hands = await detector.estimateHands(video, {flipHorizontal:false}); }
+    catch(e){}
+  }
+
+  sh.textContent = `Hands: ${hands.length}`;
+  tip.textContent = hands.length===0 ? 'Show your hands'
+                  : hands.length===1 ? 'Spread your fingers!'
+                  : 'Portal mode active!';
+
+  if(hands.length>0) drawHand(hands[0].keypoints);
+  if(hands.length>1){ drawHand(hands[1].keypoints); drawPortal(hands[0].keypoints,hands[1].keypoints); }
+
+  // FPS
+  frameCount++;
+  const now=performance.now();
+  if(now-lastFpsT>800){
+    sf.textContent=`FPS: ${Math.round(frameCount/((now-lastFpsT)/1000))}`;
+    frameCount=0; lastFpsT=now;
+  }
+  requestAnimationFrame(detect);
+}
+
+async function startCamera(){
+  startBtn.style.display='none';
+  msg.textContent='Starting camera…';
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video:{ facingMode:'user', width:{ideal:480}, height:{ideal:640} }
+    });
+    video.srcObject = stream;
+    await new Promise(r=>{ video.onloadedmetadata=r; });
+    video.play();
+    msg.textContent='Loading model…';
+    resize();
+
+    // Use MediaPipe lite model via TFJS runtime — small & mobile-friendly
+    const model = handPoseDetection.SupportedModels.MediaPipeHands;
+    detector = await handPoseDetection.createDetector(model, {
+      runtime: 'tfjs',
+      modelType: 'lite',
+      maxHands: 2
+    });
+
+    overlay.style.display='none';
+    running=true;
+    detect();
+  } catch(e){
+    msg.textContent='Error: '+e.message;
+    msg.style.color='#f55';
+    startBtn.style.display='block';
+    startBtn.textContent='Retry';
+  }
+}
+
+// Auto-start; show button if permission needed
+(async()=>{
+  msg.textContent='Requesting camera…';
+  // Show button after 1s if nothing happens (iOS often needs a tap)
+  const t = setTimeout(()=>{ startBtn.style.display='block'; msg.textContent='Tap to start'; }, 1200);
+  try{
+    await startCamera();
+    clearTimeout(t);
+  } catch(e){
+    clearTimeout(t);
+    startBtn.style.display='block';
+  }
+})();
+</script>
+</body>
+</html>
